@@ -1,0 +1,133 @@
+name: secure-build-publish
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '0 0 * * 1' # Monday 09:00 KST
+
+permissions: {}
+
+concurrency:
+  group: secure-build-publish-${{ github.sha }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Test the backend
+        run: docker build --platform linux/amd64 --target test --file Dockerfile .
+
+  publish:
+    needs: test
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+    env:
+      AR_HOST: asia-northeast3-docker.pkg.dev
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      GCP_AR_REPO: ${{ vars.GCP_AR_REPO }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Build the linux/amd64 release image
+        run: |
+          docker build --platform linux/amd64 --target final --file Dockerfile \
+            --provenance=false --sbom=false \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label 'student-id=20221762' \
+            --tag "todo-final:$GITHUB_SHA" .
+
+      - name: Authenticate to Google Cloud via WIF
+        id: gcp
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - name: Publish and verify matching manifests
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AR_ACCESS_TOKEN: ${{ steps.gcp.outputs.access_token }}
+        run: |
+          : "${GCP_PROJECT_ID:?GCP_PROJECT_ID is required}"
+          : "${GCP_AR_REPO:?GCP_AR_REPO is required}"
+          export DOCKER_CONFIG
+          DOCKER_CONFIG="$(mktemp -d)"
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true; docker logout "$AR_HOST" >/dev/null 2>&1 || true; rmdir "$DOCKER_CONFIG" 2>/dev/null || true' EXIT
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          printf '%s\n' "$AR_ACCESS_TOKEN" | docker login "$AR_HOST" --username oauth2accesstoken --password-stdin
+
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          gh_image="ghcr.io/$owner/todo-gemini-agent-final"
+          ar_image="$AR_HOST/$GCP_PROJECT_ID/$GCP_AR_REPO/todo-gemini-agent-final"
+          gh_ref="$gh_image:$GITHUB_SHA"
+          ar_ref="$ar_image:$GITHUB_SHA"
+
+          lookup_digest() {
+            local result digest
+            if result="$(docker buildx imagetools inspect "$1" 2>&1)"; then
+              digest="$(awk '$1 == "Digest:" { print $2; exit }' <<< "$result")"
+              [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
+              printf '%s\n' "$digest"
+            elif ! grep -Eiq 'manifest unknown|: not found([[:space:]]|$)' <<< "$result"; then
+              printf '%s\n' "$result" >&2
+              return 1
+            fi
+          }
+
+          gh_digest="$(lookup_digest "$gh_ref")"
+          ar_digest="$(lookup_digest "$ar_ref")"
+          if [[ -n "$gh_digest" && -n "$ar_digest" && "$gh_digest" != "$ar_digest" ]]; then
+            echo 'The existing commit tags have different manifests' >&2
+            exit 1
+          fi
+
+          source="todo-final:$GITHUB_SHA"
+          if [[ -n "$gh_digest" && -z "$ar_digest" ]]; then
+            source="$gh_image@$gh_digest"
+            docker pull "$source"
+          elif [[ -n "$ar_digest" && -z "$gh_digest" ]]; then
+            source="$ar_image@$ar_digest"
+            docker pull "$source"
+          fi
+
+          if [[ -z "$gh_digest" ]]; then
+            docker tag "$source" "$gh_ref"
+            docker push "$gh_ref"
+          fi
+          if [[ -z "$ar_digest" ]]; then
+            docker tag "$source" "$ar_ref"
+            docker push "$ar_ref"
+          fi
+
+          gh_digest="$(lookup_digest "$gh_ref")"
+          ar_digest="$(lookup_digest "$ar_ref")"
+          [[ -n "$gh_digest" && "$gh_digest" == "$ar_digest" ]] || {
+            echo 'Published manifests differ or a tag is missing' >&2
+            exit 1
+          }
+          printf 'ghcr: %s\nartifact registry: %s\nimage digest = %s\n' "$gh_ref" "$ar_ref" "$ar_digest"
